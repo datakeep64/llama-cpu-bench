@@ -1,0 +1,88 @@
+name: cpu-bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  IMAGE: ghcr.io/ggml-org/llama.cpp:server-v1.1.1@sha256:274fd90110965ee3c3bf519894745d139eb537c2ea045225c86a9fec8601a21c
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Qwen3-4B-Instruct-2507 Q4_K_M
+            url: https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+            sha256: 3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597
+          - name: Qwen3-1.7B Q4_K_M
+            url: https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf
+            sha256: b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897
+    steps:
+      - name: Machine
+        run: |
+          {
+            echo "## ${{ matrix.name }}"
+            echo '```'
+            echo "nproc: $(nproc)"
+            free -h | head -2
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
+            echo "SIMD: $(grep -o -w -E 'avx2|avx512f|avx512_vnni|avx_vnni|fma|f16c' /proc/cpuinfo | sort -u | tr '\n' ' ')"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Download model
+        run: |
+          mkdir -p models
+          curl -fL --retry 3 -o models/model.gguf "${{ matrix.url }}"
+          echo "${{ matrix.sha256 }}  models/model.gguf" | sha256sum -c -
+
+      - name: Pull image
+        run: docker pull "$IMAGE"
+
+      - name: llama-bench (4 threads)
+        run: |
+          # pp1300: reading the warm-up prefix (system prompt + tool schemas)
+          # pp200:  reading new input on a later step
+          # tg80:   writing a tool call or a short answer
+          # -d 1500: the same, with 1,500 tokens already in context (a mid-run step)
+          docker run --rm -v "$PWD/models:/models:ro" --entrypoint /app/llama "$IMAGE" \
+            bench -m /models/model.gguf -t 4 -p 1300,200 -n 80 -d 0,1500 -r 3 -o md 2>/dev/null \
+            | tee bench.md
+          { echo '### llama-bench, 4 threads'; cat bench.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: llama-server end to end
+        run: |
+          docker run -d --name llm -p 8080:8080 -v "$PWD/models:/models:ro" "$IMAGE" \
+            -m /models/model.gguf --host 0.0.0.0 --port 8080 --jinja -c 16384 --parallel 2 -t 4
+          for i in $(seq 1 60); do curl -sf localhost:8080/health && break; sleep 2; done
+          cat > server_bench.py <<'PY'
+          import json, time, urllib.request
+          prefix = "You are a hospital bed management assistant. " * 120  # ~1,000-token fixed prefix
+          def chat(msgs, n):
+              body = json.dumps({"messages": msgs, "max_tokens": n, "temperature": 0, "cache_prompt": True}).encode()
+              req = urllib.request.Request("http://localhost:8080/v1/chat/completions", body,
+                                           {"Content-Type": "application/json"})
+              t = time.time()
+              r = json.load(urllib.request.urlopen(req, timeout=600))
+              return time.time() - t, r["timings"]
+          print("| call | wall s | prompt tok | cached | prompt tok/s | gen tok | gen tok/s |")
+          print("|---|---|---|---|---|---|---|")
+          base = [{"role": "system", "content": prefix}]
+          for label, msgs, n in [
+              ("cold prefix", base + [{"role": "user", "content": "ping"}], 1),
+              ("warm, short reply", base + [{"role": "user", "content": "Say hello in five words."}], 40),
+              ("warm, 300 new tokens + 80 out",
+               base + [{"role": "user", "content": "Summarise: " + "beds are free in the west wing. " * 40}], 80),
+          ]:
+              wall, t = chat(msgs, n)
+              print(f"| {label} | {wall:.1f} | {t['prompt_n']} | {t.get('cache_n', 0)} | "
+                    f"{t['prompt_per_second']:.1f} | {t['predicted_n']} | {t['predicted_per_second']:.1f} |")
+          PY
+          python3 server_bench.py | tee server.md
+          { echo '### llama-server, 4 threads, --parallel 2'; cat server.md; } >> "$GITHUB_STEP_SUMMARY"
+          docker stats --no-stream llm --format 'memory: {{.MemUsage}}' | tee -a "$GITHUB_STEP_SUMMARY"
